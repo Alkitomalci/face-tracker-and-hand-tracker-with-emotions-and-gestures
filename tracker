@@ -1,0 +1,680 @@
+"""
+╔══════════════════════════════════════════════════════════════════╗
+║     HUMAN FACE + BODY + HAND TRACKER  v3  —  PyCharm Ready      ║
+╠══════════════════════════════════════════════════════════════════╣
+║  • MediaPipe Pose   — full body tracking                         ║
+║  • MediaPipe Face   — face detection + emotion colour            ║
+║  • MediaPipe Hands  — both hands, all 21 finger landmarks        ║
+║  • GREEN box  →  happy / neutral / surprise                      ║
+║  • RED   box  →  sad / angry / fear / disgust                    ║
+║  • Unique ID per person  (#1, #2 …)                              ║
+║  • Kalman-filter stabilisation                                   ║
+║  • Live counter top-left                                         ║
+╠══════════════════════════════════════════════════════════════════╣
+║  INSTALL (once in PyCharm terminal):                             ║
+║    pip install opencv-python mediapipe deepface tf-keras         ║
+╠══════════════════════════════════════════════════════════════════╣
+║  CONTROLS:  Q=quit  P=pause  R=reset IDs  S=screenshot           ║
+╚══════════════════════════════════════════════════════════════════╝
+"""
+
+import cv2
+import numpy as np
+import mediapipe as mp
+import threading
+import time
+import math
+from collections import deque
+
+# ── CONFIG ────────────────────────────────────────────────────────────────────
+CAMERA_INDEX       = 0       # change if wrong camera
+FRAME_WIDTH        = 1280
+FRAME_HEIGHT       = 720
+DETECT_EVERY_N     = 2       # run detection every N frames (1 = every frame)
+MAX_MISSED         = 20      # frames before track is dropped
+MAX_MATCH_DIST     = 150     # centroid px distance for re-association
+EMOTION_INTERVAL   = 4.0     # seconds between emotion re-analyses
+TRAIL_LEN          = 30
+FONT               = cv2.FONT_HERSHEY_DUPLEX
+NEGATIVE_EMOTIONS  = {"sad", "angry", "fear", "disgust"}
+
+# ── KALMAN BOX ────────────────────────────────────────────────────────────────
+class KalmanBox:
+    def __init__(self, bbox):
+        self.kf = cv2.KalmanFilter(8, 4)
+        self.kf.measurementMatrix = np.eye(4, 8, dtype=np.float32)
+        self.kf.transitionMatrix  = np.eye(8,    dtype=np.float32)
+        for i in range(4):
+            self.kf.transitionMatrix[i, i+4] = 1.0
+        self.kf.processNoiseCov     = np.eye(8, dtype=np.float32) * 0.03
+        self.kf.measurementNoiseCov = np.eye(4, dtype=np.float32) * 0.8
+        self.kf.errorCovPost        = np.eye(8, dtype=np.float32)
+        x, y, w, h = [float(v) for v in bbox]
+        s = np.array([[x],[y],[w],[h],[0],[0],[0],[0]], dtype=np.float32)
+        self.kf.statePre  = s.copy()
+        self.kf.statePost = s.copy()
+
+    def predict(self):
+        return self.kf.predict()[:4].flatten().astype(int)
+
+    def update(self, bbox):
+        x, y, w, h = [float(v) for v in bbox]
+        self.kf.correct(np.array([[x],[y],[w],[h]], dtype=np.float32))
+        return self.kf.statePost[:4].flatten().astype(int)
+
+
+# ── PERSON TRACK ──────────────────────────────────────────────────────────────
+class Track:
+    def __init__(self, tid, bbox):
+        self.id           = tid
+        self.kalman       = KalmanBox(bbox)
+        self.bbox         = tuple(int(v) for v in bbox)
+        self.face_bbox    = None
+        self.emotion      = "neutral"
+        self.color        = (0, 200, 60)
+        self.missed       = 0
+        self.confirmed    = False
+        self.analyzing    = False
+        self.last_emo_t   = 0.0
+        self.trail        = deque(maxlen=TRAIL_LEN)
+        self.trail.append(self._cen(self.bbox))
+
+    @staticmethod
+    def _cen(b): return (b[0]+b[2]//2, b[1]+b[3]//2)
+
+    def update(self, bbox):
+        s = self.kalman.update(bbox)
+        self.bbox      = tuple(s)
+        self.missed    = 0
+        self.confirmed = True
+        self.trail.append(self._cen(self.bbox))
+
+    def predict(self):
+        s = self.kalman.predict()
+        self.bbox   = tuple(s)
+        self.missed += 1
+        self.trail.append(self._cen(self.bbox))
+
+    def set_emotion(self, emo):
+        self.emotion = emo
+        self.color   = (30, 30, 220) if emo in NEGATIVE_EMOTIONS else (0, 200, 60)
+
+    def focus_box(self):
+        return self.face_bbox if self.face_bbox else self.bbox
+
+
+# ── TRACKER ───────────────────────────────────────────────────────────────────
+class Tracker:
+    def __init__(self):
+        self.tracks: dict = {}
+        self.nid = 1
+
+    @staticmethod
+    def _cen(b): return (b[0]+b[2]//2, b[1]+b[3]//2)
+
+    def update(self, dets):
+        if not dets:
+            for tid in list(self.tracks):
+                self.tracks[tid].predict()
+                if self.tracks[tid].missed > MAX_MISSED:
+                    del self.tracks[tid]
+            return self.tracks
+
+        if not self.tracks:
+            for d in dets:
+                self.tracks[self.nid] = Track(self.nid, d)
+                self.nid += 1
+            return self.tracks
+
+        ids  = list(self.tracks.keys())
+        cost = np.full((len(ids), len(dets)), 9999.0)
+        for i, tid in enumerate(ids):
+            tc = self._cen(self.tracks[tid].bbox)
+            for j, d in enumerate(dets):
+                dc = self._cen(d)
+                cost[i, j] = math.hypot(tc[0]-dc[0], tc[1]-dc[1])
+
+        mt, md = set(), set()
+        for flat in np.argsort(cost.ravel()):
+            i, j = divmod(int(flat), len(dets))
+            if i in mt or j in md:
+                continue
+            if cost[i, j] < MAX_MATCH_DIST:
+                self.tracks[ids[i]].update(dets[j])
+                mt.add(i); md.add(j)
+
+        for i, tid in enumerate(ids):
+            if i not in mt:
+                self.tracks[tid].predict()
+                if self.tracks[tid].missed > MAX_MISSED:
+                    del self.tracks[tid]
+
+        for j in range(len(dets)):
+            if j not in md:
+                self.tracks[self.nid] = Track(self.nid, dets[j])
+                self.nid += 1
+
+        return self.tracks
+
+    def reset(self):
+        self.tracks = {}
+        self.nid = 1
+
+
+# ── EMOTION ANALYSIS ──────────────────────────────────────────────────────────
+def _run_emotion(track, crop):
+    try:
+        from deepface import DeepFace
+        r   = DeepFace.analyze(crop, actions=["emotion"],
+                               enforce_detection=False, silent=True)
+        emo = (r[0] if isinstance(r, list) else r).get("dominant_emotion", "neutral").lower()
+        track.set_emotion(emo)
+    except Exception:
+        pass
+    finally:
+        track.analyzing  = False
+        track.last_emo_t = time.time()
+
+def maybe_analyse(track, crop):
+    if track.analyzing:
+        return
+    if time.time() - track.last_emo_t < EMOTION_INTERVAL:
+        return
+    if crop is None or crop.size == 0:
+        return
+    h, w = crop.shape[:2]
+    if h < 40 or w < 40:
+        return
+    track.analyzing = True
+    threading.Thread(target=_run_emotion, args=(track, crop.copy()), daemon=True).start()
+
+
+# ── DRAW HELPERS ──────────────────────────────────────────────────────────────
+def rounded_rect(img, x, y, w, h, col, t=2, r=10):
+    x2, y2 = x+w, y+h
+    cv2.line(img, (x+r, y),   (x2-r, y),   col, t)
+    cv2.line(img, (x+r, y2),  (x2-r, y2),  col, t)
+    cv2.line(img, (x,   y+r), (x,    y2-r),col, t)
+    cv2.line(img, (x2,  y+r), (x2,   y2-r),col, t)
+    cv2.ellipse(img, (x+r,  y+r),  (r,r), 180, 0, 90, col, t)
+    cv2.ellipse(img, (x2-r, y+r),  (r,r), 270, 0, 90, col, t)
+    cv2.ellipse(img, (x+r,  y2-r), (r,r),  90, 0, 90, col, t)
+    cv2.ellipse(img, (x2-r, y2-r), (r,r),   0, 0, 90, col, t)
+
+def pill_label(img, text, x, y, col):
+    (tw, th), _ = cv2.getTextSize(text, FONT, 0.55, 1)
+    p = 5
+    H, W = img.shape[:2]
+    x1, y1 = max(0, x),        max(0, y - th - p*2)
+    x2, y2 = min(W, x+tw+p*2), min(H, y)
+    ov = img.copy()
+    cv2.rectangle(ov, (x1,y1), (x2,y2), (15,15,15), -1)
+    cv2.addWeighted(ov, 0.65, img, 0.35, 0, img)
+    cv2.putText(img, text, (x1+p, y2-p), FONT, 0.55, col, 1, cv2.LINE_AA)
+
+def draw_trail(img, pts, col):
+    pl = list(pts)
+    for i in range(1, len(pl)):
+        a = i / len(pl)
+        c = tuple(int(v * a) for v in col)
+        cv2.circle(img, pl[i], max(1, int(3*a)), c, -1)
+
+
+def draw_face_box(img, fx, fy, fw, fh, col, emotion, pid, analyzing):
+    """
+    Finger-style face box:
+    - Corner bracket lines (like finger bones)
+    - Glowing dot at each corner (like fingertips)
+    - THREAT / NOT A THREAT label
+    - ID label
+    """
+    H, W = img.shape[:2]
+    x1, y1, x2, y2 = fx, fy, fx+fw, fy+fh
+    arm = int(min(fw, fh) * 0.22)   # bracket arm length
+
+    threat     = emotion in NEGATIVE_EMOTIONS
+    status_col = (30, 30, 220) if threat else (0, 200, 60)
+    status_txt = "!! THREAT !!" if threat else "NOT A THREAT"
+
+    # ── corner bracket lines (4 corners, 2 lines each) ───────────────────────
+    corners = [
+        (x1, y1, +1, +1),
+        (x2, y1, -1, +1),
+        (x2, y2, -1, -1),
+        (x1, y2, +1, -1),
+    ]
+    for cx, cy, dx, dy in corners:
+        cv2.line(img, (cx, cy), (cx + dx*arm, cy),       col, 2, cv2.LINE_AA)
+        cv2.line(img, (cx, cy), (cx,          cy+dy*arm),col, 2, cv2.LINE_AA)
+
+    # ── glowing dot at each corner (finger-tip style) ─────────────────────────
+    for cx, cy, _, _ in corners:
+        cv2.circle(img, (cx, cy), 9,  tuple(int(v*0.35) for v in col), -1, cv2.LINE_AA)
+        cv2.circle(img, (cx, cy), 6,  col,             2, cv2.LINE_AA)
+        cv2.circle(img, (cx, cy), 3,  (255, 255, 255), -1, cv2.LINE_AA)
+
+    # ── thin connector lines along the edges between corners ─────────────────
+    edge_col = tuple(int(v * 0.3) for v in col)
+    cv2.line(img, (x1+arm, y1), (x2-arm, y1), edge_col, 1, cv2.LINE_AA)
+    cv2.line(img, (x1+arm, y2), (x2-arm, y2), edge_col, 1, cv2.LINE_AA)
+    cv2.line(img, (x1, y1+arm), (x1, y2-arm), edge_col, 1, cv2.LINE_AA)
+    cv2.line(img, (x2, y1+arm), (x2, y2-arm), edge_col, 1, cv2.LINE_AA)
+
+    # ── centre crosshair ─────────────────────────────────────────────────────
+    cx_c = fx + fw//2
+    cy_c = fy + fh//2
+    cv2.drawMarker(img, (cx_c, cy_c), col, cv2.MARKER_CROSS, 16, 1, cv2.LINE_AA)
+
+    # ── ID label (top-left of box) ────────────────────────────────────────────
+    id_txt = f"#{pid}"
+    (tw, th), _ = cv2.getTextSize(id_txt, FONT, 0.55, 1)
+    ov = img.copy()
+    cv2.rectangle(ov, (x1, y1-th-10), (x1+tw+10, y1), (15,15,15), -1)
+    cv2.addWeighted(ov, 0.65, img, 0.35, 0, img)
+    cv2.putText(img, id_txt, (x1+5, y1-4), FONT, 0.55, col, 1, cv2.LINE_AA)
+
+    # ── THREAT / NOT A THREAT banner (bottom of box) ──────────────────────────
+    (sw, sh), _ = cv2.getTextSize(status_txt, FONT, 0.65, 1)
+    sx = max(0, cx_c - sw//2 - 8)
+    sy = min(H-1, y2 + 4)
+    sx2= min(W-1, sx + sw + 16)
+    sy2= min(H-1, sy + sh + 10)
+    ov = img.copy()
+    cv2.rectangle(ov, (sx, sy), (sx2, sy2), (15,15,15), -1)
+    cv2.addWeighted(ov, 0.7, img, 0.3, 0, img)
+    cv2.putText(img, status_txt, (sx+8, sy2-4), FONT, 0.65, status_col, 1, cv2.LINE_AA)
+
+    # ── emotion text (small, above box) ──────────────────────────────────────
+    cv2.putText(img, emotion, (x1+arm+4, y1-4), FONT, 0.42, col, 1, cv2.LINE_AA)
+
+    # ── cyan dot while analysing ──────────────────────────────────────────────
+    if analyzing:
+        cv2.circle(img, (x2-10, y1+10), 5, (0, 200, 255), -1)
+
+
+
+
+def draw_face_mesh(img, mesh_results, W, H, col):
+    """
+    Full triangulated wireframe mesh (468 landmarks, all tessellation triangles)
+    — matches the 3D face mask wireframe style.
+    """
+    if not mesh_results or not mesh_results.multi_face_landmarks:
+        return
+
+    mp_face_mesh = mp.solutions.face_mesh
+
+    for face_lm in mesh_results.multi_face_landmarks:
+        pts = [(int(lm.x * W), int(lm.y * H)) for lm in face_lm.landmark]
+
+        # ── full tessellation (all triangles) — thin, semi-transparent ────────
+        tess_col = tuple(int(v * 0.55) for v in col)
+        for conn in mp_face_mesh.FACEMESH_TESSELATION:
+            a, b = conn
+            if 0 <= a < len(pts) and 0 <= b < len(pts):
+                cv2.line(img, pts[a], pts[b], tess_col, 1, cv2.LINE_AA)
+
+        # ── contours on top (brighter) — face oval, eyes, lips, brows ─────────
+        contour_col = tuple(min(255, int(v * 1.1)) for v in col)
+        for conn in mp_face_mesh.FACEMESH_CONTOURS:
+            a, b = conn
+            if 0 <= a < len(pts) and 0 <= b < len(pts):
+                cv2.line(img, pts[a], pts[b], contour_col, 1, cv2.LINE_AA)
+
+        # ── landmark dots at key points (eyes, nose tip, mouth corners) ───────
+        KEY_PTS = [1, 4, 5, 195, 197,          # nose
+                   33, 133, 362, 263,           # eye corners
+                   61, 291, 0, 17,             # mouth
+                   10, 152, 234, 454]          # face boundary
+        dot_col = (255, 255, 255)
+        for idx in KEY_PTS:
+            if idx < len(pts):
+                cv2.circle(img, pts[idx], 2, dot_col, -1, cv2.LINE_AA)
+
+
+def draw_hud(img, count, fps, paused):
+    H, W = img.shape[:2]
+    ov = img.copy()
+    cv2.rectangle(ov, (0,0), (270,75), (10,10,10), -1)
+    cv2.addWeighted(ov, 0.6, img, 0.4, 0, img)
+    cv2.putText(img, f"PEOPLE: {count}", (10,28), FONT, 0.75, (0,230,230),  1, cv2.LINE_AA)
+    cv2.putText(img, f"FPS:  {fps:5.1f}", (10,56), FONT, 0.62, (180,180,180),1, cv2.LINE_AA)
+    if paused:
+        cv2.putText(img, "|| PAUSED", (10,74), FONT, 0.5, (0,120,255), 1, cv2.LINE_AA)
+    cv2.rectangle(img, (0, H-34), (340, H), (10,10,10), -1)
+    cv2.putText(img, "GREEN = happy/neutral",  (8,   H-12), FONT, 0.45, (0,200,60),  1)
+    cv2.putText(img, "RED = sad/angry/fear",   (180, H-12), FONT, 0.45, (30,30,220), 1)
+
+
+# ── HAND WIREFRAME MESH ───────────────────────────────────────────────────────
+# Triangles covering the palm and each finger segment
+# Each tuple = 3 landmark indices forming a triangle
+HAND_TRIANGLES = [
+    # Palm base
+    (0,1,5), (0,5,9), (0,9,13), (0,13,17),
+    (1,2,5), (5,6,9), (9,10,13), (13,14,17),
+    (5,9,10),(9,13,14),(13,17,18),
+    # Thumb segments
+    (1,2,3),(2,3,4),
+    # Index segments
+    (5,6,7),(6,7,8),
+    # Middle segments
+    (9,10,11),(10,11,12),
+    # Ring segments
+    (13,14,15),(14,15,16),
+    # Pinky segments
+    (17,18,19),(18,19,20),
+    # Between fingers (web)
+    (4,5,8),(8,9,12),(12,13,16),(16,17,20),
+]
+
+# All bone connections (for contour lines on top)
+HAND_BONES = [
+    (0,1),(1,2),(2,3),(3,4),
+    (0,5),(5,6),(6,7),(7,8),
+    (0,9),(9,10),(10,11),(11,12),
+    (0,13),(13,14),(14,15),(15,16),
+    (0,17),(17,18),(18,19),(19,20),
+    (5,9),(9,13),(13,17),(0,17),
+]
+
+FINGERTIPS = [4, 8, 12, 16, 20]
+
+
+def count_fingers(lm_list, label):
+    fingers = []
+    if label == "Right":
+        fingers.append(1 if lm_list[4][0] < lm_list[3][0] else 0)
+    else:
+        fingers.append(1 if lm_list[4][0] > lm_list[3][0] else 0)
+    for tip, pip in [(8,6), (12,10), (16,14), (20,18)]:
+        fingers.append(1 if lm_list[tip][1] < lm_list[pip][1] else 0)
+    return sum(fingers), fingers
+
+
+def draw_hands(img, hand_results, W, H):
+    """Triangulated wireframe mesh on hands — matches face mesh style."""
+    if not hand_results or not hand_results.multi_hand_landmarks:
+        return
+
+    for hand_idx, hand_lm in enumerate(hand_results.multi_hand_landmarks):
+        label    = hand_results.multi_handedness[hand_idx].classification[0].label
+        hand_col = (100, 220, 255) if label == "Right" else (255, 160, 80)
+
+        pts = [(int(lm.x * W), int(lm.y * H)) for lm in hand_lm.landmark]
+
+        # ── filled triangles (very faint) ─────────────────────────────────────
+        fill_col = tuple(int(v * 0.12) for v in hand_col)
+        for a, b, c in HAND_TRIANGLES:
+            tri = np.array([pts[a], pts[b], pts[c]], dtype=np.int32)
+            ov  = img.copy()
+            cv2.fillPoly(ov, [tri], fill_col)
+            cv2.addWeighted(ov, 0.35, img, 0.65, 0, img)
+
+        # ── triangle edges (tessellation lines) ───────────────────────────────
+        tess_col = tuple(int(v * 0.55) for v in hand_col)
+        for a, b, c in HAND_TRIANGLES:
+            cv2.line(img, pts[a], pts[b], tess_col, 1, cv2.LINE_AA)
+            cv2.line(img, pts[b], pts[c], tess_col, 1, cv2.LINE_AA)
+            cv2.line(img, pts[c], pts[a], tess_col, 1, cv2.LINE_AA)
+
+        # ── contour bones on top (brighter) ───────────────────────────────────
+        for a, b in HAND_BONES:
+            cv2.line(img, pts[a], pts[b], hand_col, 1, cv2.LINE_AA)
+
+        # ── landmark dots at every joint ──────────────────────────────────────
+        for i, pt in enumerate(pts):
+            if i in FINGERTIPS:
+                # bright tip node
+                cv2.circle(img, pt, 4, hand_col,        -1, cv2.LINE_AA)
+                cv2.circle(img, pt, 4, (255,255,255),    1, cv2.LINE_AA)
+                cv2.circle(img, pt, 2, (255,255,255),   -1, cv2.LINE_AA)
+            else:
+                # knuckle node
+                cv2.circle(img, pt, 3, hand_col,        -1, cv2.LINE_AA)
+                cv2.circle(img, pt, 3, (255,255,255),    1, cv2.LINE_AA)
+
+        # ── finger count banner below wrist ───────────────────────────────────
+        count, _ = count_fingers(pts, label)
+        wrist    = pts[0]
+        banner   = f"{label}  {count} finger{'s' if count != 1 else ''} up"
+        (tw, th), _ = cv2.getTextSize(banner, FONT, 0.55, 1)
+        bx1 = max(0, wrist[0] - tw//2 - 8)
+        by1 = min(H-1, wrist[1] + 12)
+        bx2 = min(W-1, bx1 + tw + 16)
+        by2 = min(H-1, by1 + th + 10)
+        ov  = img.copy()
+        cv2.rectangle(ov, (bx1,by1),(bx2,by2),(15,15,15),-1)
+        cv2.addWeighted(ov, 0.7, img, 0.3, 0, img)
+        cv2.putText(img, banner, (bx1+8, by2-4), FONT, 0.55, hand_col, 1, cv2.LINE_AA)
+
+
+# ── MAIN ──────────────────────────────────────────────────────────────────────
+def main():
+    print("=" * 55)
+    print("  HUMAN TRACKER v2  —  starting …")
+    print("  Q=quit  P=pause  R=reset IDs  S=screenshot")
+    print("=" * 55)
+
+    # MediaPipe Pose — model_complexity=0 is fastest
+    mp_pose = mp.solutions.pose
+    pose    = mp_pose.Pose(
+        static_image_mode=False,
+        model_complexity=0,
+        smooth_landmarks=True,
+        min_detection_confidence=0.45,
+        min_tracking_confidence=0.45
+    )
+
+    # MediaPipe Face Detection — model 0 = short range (good for webcam)
+    mp_face  = mp.solutions.face_detection
+    face_det = mp_face.FaceDetection(
+        model_selection=0,
+        min_detection_confidence=0.4
+    )
+
+    # MediaPipe Face Mesh — 468 facial landmarks for line drawing
+    mp_mesh  = mp.solutions.face_mesh
+    face_mesh = mp_mesh.FaceMesh(
+        static_image_mode=False,
+        max_num_faces=4,
+        refine_landmarks=False,
+        min_detection_confidence=0.4,
+        min_tracking_confidence=0.4
+    )
+
+    # MediaPipe Hands — up to 4 hands, all 21 landmarks per hand
+    mp_hands = mp.solutions.hands
+    hands    = mp_hands.Hands(
+        static_image_mode=False,
+        max_num_hands=4,
+        model_complexity=0,
+        min_detection_confidence=0.4,
+        min_tracking_confidence=0.4
+    )
+
+    tracker = Tracker()
+
+    cap = cv2.VideoCapture(CAMERA_INDEX)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH,  FRAME_WIDTH)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_HEIGHT)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE,   1)
+    cap.set(cv2.CAP_PROP_FPS,          30)
+
+    if not cap.isOpened():
+        print(f"[ERROR] Cannot open camera {CAMERA_INDEX}")
+        return
+
+    W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    print(f"  Camera: {W}x{H}  ready.\n")
+
+    # ── RESIZABLE WINDOW (drag corners to resize, drag title bar to move) ─────
+    WIN = "Tracker | Q P R S"
+    cv2.namedWindow(WIN, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(WIN, 1280, 720)
+
+    paused         = False
+    fn             = 0
+    fps            = 0.0
+    fps_fc         = 0
+    fps_t          = time.time()
+    ss_n           = 0
+    disp           = np.zeros((H, W, 3), np.uint8)
+    last_body_dets = []
+    last_face_dets = []
+    last_hand_res  = None
+    last_mesh_res  = None
+    pulse_t        = 0.0   # drives pulsing glow (0→1→0)
+
+    while True:
+        key = cv2.waitKey(1) & 0xFF
+        if key == ord('q'):
+            break
+        elif key == ord('p'):
+            paused = not paused
+            print("  PAUSED" if paused else "  RESUMED")
+        elif key == ord('r'):
+            tracker.reset()
+            print("  IDs reset.")
+        elif key == ord('s'):
+            nm = f"shot_{ss_n:04d}.png"
+            cv2.imwrite(nm, disp)
+            print(f"  Screenshot -> {nm}")
+            ss_n += 1
+
+        if paused:
+            cv2.imshow(WIN, disp)
+            continue
+
+        ret, frame = cap.read()
+        if not ret:
+            continue
+
+        fn    += 1
+        fps_fc += 1
+        now = time.time()
+        if now - fps_t >= 1.0:
+            fps    = fps_fc / (now - fps_t)
+            fps_fc = 0
+            fps_t  = now
+
+        disp = frame.copy()
+        rgb  = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+        # ── DETECTION (skip frames for speed) ────────────────────────────────
+        if fn % DETECT_EVERY_N == 0:
+
+            # Body via Pose (half-size input = 2x speed)
+            small_rgb = cv2.resize(rgb, (W//2, H//2))
+            pose_res  = pose.process(small_rgb)
+            body_dets = []
+            if pose_res.pose_landmarks:
+                lm = pose_res.pose_landmarks.landmark
+                xs = [l.x for l in lm if l.visibility > 0.3]
+                ys = [l.y for l in lm if l.visibility > 0.3]
+                if xs and ys:
+                    bx  = max(0, int(min(xs)*W) - 20)
+                    by  = max(0, int(min(ys)*H) - 20)
+                    bx2 = min(W, int(max(xs)*W) + 20)
+                    by2 = min(H, int(max(ys)*H) + 20)
+                    body_dets.append((bx, by, bx2-bx, by2-by))
+            last_body_dets = body_dets
+
+            # Face via MediaPipe Face Detection
+            fd_res    = face_det.process(rgb)
+            face_dets = []
+            if fd_res.detections:
+                for det in fd_res.detections:
+                    bb = det.location_data.relative_bounding_box
+                    fx = max(0, int(bb.xmin * W) - 10)
+                    fy = max(0, int(bb.ymin * H) - 10)
+                    fw = min(int(bb.width  * W) + 20, W - fx)
+                    fh = min(int(bb.height * H) + 20, H - fy)
+                    face_dets.append((fx, fy, fw, fh))
+            last_face_dets = face_dets
+
+            # Hands via MediaPipe Hands
+            hand_res = hands.process(rgb)
+            last_hand_res = hand_res
+
+            # Face Mesh for landmark lines
+            mesh_res     = face_mesh.process(rgb)
+            last_mesh_res = mesh_res
+
+        # ── UPDATE TRACKER ────────────────────────────────────────────────────
+        # Use body detections if available, else fall back to faces
+        dets_to_track = last_body_dets if last_body_dets else last_face_dets
+        tracks = tracker.update(dets_to_track)
+
+        # ── ASSIGN FACES to TRACKS ────────────────────────────────────────────
+        for t in tracks.values():
+            t.face_bbox = None
+            for fb in last_face_dets:
+                fc_x = fb[0] + fb[2]//2
+                fc_y = fb[1] + fb[3]//2
+                bx, by, bw, bh = t.bbox
+                if bx <= fc_x <= bx+bw and by <= fc_y <= by+bh:
+                    t.face_bbox = fb
+                    break
+            # emotion analysis
+            if t.face_bbox:
+                fx, fy, fw, fh = t.face_bbox
+                crop = frame[fy:fy+fh, fx:fx+fw]
+                maybe_analyse(t, crop)
+
+        # ── DRAW ──────────────────────────────────────────────────────────────
+        for t in tracks.values():
+            if t.missed > 0 and not t.confirmed:
+                continue
+
+            col   = t.color
+
+            draw_trail(disp, t.trail, col)
+
+            # body box (thin, dimmed rounded rect)
+            bx, by, bw, bh = t.bbox
+            bx, by = max(0, bx), max(0, by)
+            bw, bh = min(bw, W-bx), min(bh, H-by)
+            dim = tuple(max(0, int(v*0.35)) for v in col)
+            rounded_rect(disp, bx, by, bw, bh, dim, t=1)
+
+            # ── face mesh only (no box) ───────────────────────────────────────
+            if t.face_bbox:
+                fx, fy, fw, fh = t.face_bbox
+                # emotion dot + threat label near face, no box
+                threat     = t.emotion in NEGATIVE_EMOTIONS
+                status_col = (30, 30, 220) if threat else (0, 200, 60)
+                status_txt = "!! THREAT !!" if threat else "NOT A THREAT"
+                id_txt     = f"#{t.id}  {t.emotion}"
+                # ID above face
+                cv2.putText(disp, id_txt,     (fx, max(0,fy-8)),  FONT, 0.55, t.color,    1, cv2.LINE_AA)
+                cv2.putText(disp, status_txt, (fx, max(0,fy-28)), FONT, 0.6,  status_col, 1, cv2.LINE_AA)
+                if t.analyzing:
+                    cv2.circle(disp, (fx+fw-10, fy+10), 5, (0,200,255), -1)
+
+        # ── FACE MESH LINES ───────────────────────────────────────────────────
+        # draw for each tracked face colour (use first track's colour, else cyan)
+        mesh_col = next((t.color for t in tracks.values() if t.missed == 0), (0, 230, 200))
+        draw_face_mesh(disp, last_mesh_res, W, H, mesh_col)
+
+        # ── DRAW HANDS ────────────────────────────────────────────────────────
+        draw_hands(disp, last_hand_res, W, H)
+
+        # ── HUD ───────────────────────────────────────────────────────────────
+        visible = sum(1 for t in tracks.values() if t.missed == 0)
+        draw_hud(disp, visible, fps, paused)
+
+        cv2.imshow(WIN, disp)
+
+    cap.release()
+    pose.close()
+    face_det.close()
+    face_mesh.close()
+    hands.close()
+    cv2.destroyAllWindows()
+    print("  Done.")
+
+
+if __name__ == "__main__":
+    main()
